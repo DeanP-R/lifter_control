@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Send an explicit operator command and wait for its firmware outcome."""
+import argparse
+import sys
+from time import monotonic
+
+import rclpy
+from rclpy.node import Node
+
+from lifter_interfaces.msg import Event
+from lifter_interfaces.srv import Command
+
+COMMANDS = {'home': 1, 'absolute': 2, 'relative': 3, 'track': 4, 'hold': 5,
+            'stop': 6, 'clear': 8, 'standoff': 9, 'confirm': 17}
+TERMINAL = {1: 0x89, 2: 0x84, 3: 0x84, 17: 0x83}
+
+
+def execute(node, args):
+    gateway = node.create_client(Command, 'lifter/command')
+    events = []
+    subscription = node.create_subscription(Event, 'lifter/events', events.append, 50)
+    if not gateway.wait_for_service(timeout_sec=3):
+        raise RuntimeError('Lifter service unavailable')
+    deadline = monotonic() + 2
+    while not subscription.get_publisher_count() and monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=.05)
+    if not subscription.get_publisher_count():
+        raise RuntimeError('Lifter event publisher unavailable')
+    code = COMMANDS[args.command]
+    request = Command.Request(command=code)
+    if code == 17:
+        request.candidate_sequence = args.value
+    elif args.value is not None:
+        request.value = args.value
+    future = gateway.call_async(request)
+    rclpy.spin_until_future_complete(node, future, timeout_sec=2)
+    if not future.done():
+        raise RuntimeError('Lifter request response timed out')
+    result = future.result()
+    if not result.queued:
+        raise RuntimeError(result.message)
+    deadline = monotonic() + (18 if code == 1 else 10)
+    while monotonic() < deadline:
+        for event in events:
+            if event.code == 0xe0:
+                raise RuntimeError('Serial link lost or operation timed out')
+            if event.sequence != result.sequence:
+                continue
+            if event.code in (0x81, 0x85):
+                raise RuntimeError(f'Firmware event {event.code:#04x}, reason {event.flags:#04x}')
+            if event.code == TERMINAL.get(code, 0x80):
+                if code == 1:
+                    print(f'Home candidate {event.sequence}, encoder {event.value} counts. '
+                          'Verify the physical reference before using confirm.')
+                else:
+                    print(f'Firmware event {event.code:#04x}, sequence {event.sequence}, value {event.value}')
+                return
+        events.clear()
+        rclpy.spin_once(node, timeout_sec=.05)
+    raise RuntimeError('Firmware outcome timed out')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=COMMANDS)
+    parser.add_argument('value', type=int, nargs='?')
+    args = parser.parse_args()
+    if (args.command in ('absolute', 'relative', 'standoff', 'confirm')) != (args.value is not None):
+        parser.error('Provide one value for absolute, relative, standoff or confirm')
+    if args.command == 'confirm' and not 0 <= args.value <= 255:
+        parser.error('Confirm requires the candidate sequence byte')
+    if args.value is not None and not -(2**31) <= args.value < 2**31:
+        parser.error('Value must fit signed 32 bits')
+    rclpy.init()
+    node = Node('lifter_operator')
+    try:
+        execute(node, args)
+    except RuntimeError as error:
+        sys.exit(str(error))
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

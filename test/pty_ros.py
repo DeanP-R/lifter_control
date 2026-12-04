@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Run the installed bridge and a DDS client against virtual Protocol 2 firmware."""
+import argparse
+from collections import deque
+from contextlib import contextmanager
+import os
+import subprocess
+from time import monotonic
+
+import rclpy
+from rclpy.node import Node
+from lifter_interfaces.msg import Event, Telemetry
+from lifter_interfaces.srv import Command
+
+
+@contextmanager
+def process(command, **options):
+    child = subprocess.Popen(command, **options)
+    try:
+        yield child
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+
+
+def exercise(binary, production):
+    with process([binary, '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                 text=True) as plant:
+        port = plant.stdout.readline().strip()
+        assert port.startswith('/dev/pts/'), port
+
+        def control(command):
+            print(command, file=plant.stdin, flush=True)
+            response = plant.stdout.readline()
+            assert response.startswith('plant '), response
+
+        with process(['ros2', 'run', 'lifter_comms', 'lead_screw_node.py', '--ros-args',
+                      '-p', f'port:={port}', '-p', 'boot_delay:=0.2']):
+            node = Node('lifter_pty_test')
+            events, samples = deque(maxlen=128), deque(maxlen=50)
+            node.create_subscription(Event, 'lifter/events', events.append, 50)
+            node.create_subscription(Telemetry, 'lifter/telemetry', samples.append, 20)
+            gateway = node.create_client(Command, 'lifter/command')
+
+            def wait(check, seconds=3):
+                deadline = monotonic() + seconds
+                while monotonic() < deadline:
+                    if result := check():
+                        return result
+                    rclpy.spin_once(node, timeout_sec=.02)
+                raise AssertionError(f'Timeout; events {[(e.code,e.sequence,e.flags) for e in events]}')
+
+            def command(code, value=0, candidate=0, queued=True):
+                # The bridge allows one transaction. Wait for a keepalive to clear if needed.
+                def attempt():
+                    reply = gateway.call_async(Command.Request(command=code, value=value,
+                                                               candidate_sequence=candidate))
+                    rclpy.spin_until_future_complete(node, reply, timeout_sec=1)
+                    assert reply.done()
+                    result = reply.result()
+                    return None if result.message == 'Request in progress' else result
+
+                reply = wait(attempt)
+                assert reply.queued == queued, reply
+                return reply.sequence
+
+            def event(code, sequence=None, seconds=3):
+                return wait(lambda: next((e for e in events if e.code == code and
+                                          (sequence is None or e.sequence == sequence)), None), seconds)
+
+            try:
+                assert gateway.wait_for_service(timeout_sec=5)
+                wait(lambda: samples and samples[-1].distance_fresh)
+                if not production:
+                    control('position -7490')
+                    control('pace .75')
+                started = monotonic()
+                sequence = command(1)
+                event(0x89, sequence, 17)
+                if not production:
+                    assert monotonic() - started > 10
+                    control('pace 1')
+                wait(lambda: samples and samples[-1].state == 6 and not samples[-1].homed)
+                command(17, candidate=(sequence + 1) % 256, queued=False)
+                command(17, candidate=sequence)
+                assert event(0x83, sequence).value == 0
+                wait(lambda: samples and samples[-1].homed)
+                if production:
+                    assert event(0x81, command(3, -180)).flags == 7
+                    assert event(0x81, command(4)).flags == 7
+                else:
+                    started = monotonic()
+                    moved = command(3, -180)
+                    assert abs(event(0x84, moved).value + 180) <= 30
+                    assert monotonic() - started >= .15
+                    wait(lambda: samples and samples[-1].state == 0)
+                    assert abs(samples[-1].encoder_mm - samples[-1].encoder_counts / 100) < .001
+                    control('surface 16')
+                    tracked = command(4)
+                    event(0x80, tracked)
+                    wait(lambda: samples and samples[-1].state == 3 and
+                         abs(samples[-1].distance_mm - 10) <= 3, 8)
+                    held = command(5)
+                    event(0x80, held)
+                    control('stall 1')
+                    stalled = command(3, -400)
+                    assert event(0x85, stalled).flags == 0x20
+                    event(0x80, command(8))
+                    wait(lambda: samples and samples[-1].state == 0 and not samples[-1].homed)
+                event(0x80, command(6))
+            finally:
+                node.destroy_node()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('production_plant')
+    parser.add_argument('tracking_plant')
+    args = parser.parse_args()
+    assert os.environ.get('ROS_LOCALHOST_ONLY') == '1'
+    rclpy.init()
+    try:
+        exercise(args.production_plant, True)
+        exercise(args.tracking_plant, False)
+        print('ROS 2 DDS client → installed bridge → PTY → firmware passed')
+    finally:
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()
