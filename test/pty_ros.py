@@ -51,24 +51,28 @@ def exercise(binary, production, osir_launch):
             session = challenge = ''
             renew_at = 0.
 
-            def lease(operation):
+            def lease(operation, expect_revocation=False):
                 nonlocal session, challenge, renew_at
                 future = supervision.call_async(Supervision.Request(
                     operation=operation, session=session, challenge=challenge))
                 rclpy.spin_until_future_complete(node, future, timeout_sec=.4)
                 assert future.done()
                 reply = future.result()
+                if expect_revocation and not reply.accepted:
+                    assert reply.message == 'Invalid, stale or expired renewal', reply
+                    session = challenge = ''
+                    return
                 assert reply.accepted, reply
                 session, challenge = reply.session, reply.challenge
                 renew_at = monotonic() + .15
 
-            def wait(check, seconds=3):
+            def wait(check, seconds=3, expect_revocation=False):
                 deadline = monotonic() + seconds
                 while monotonic() < deadline:
-                    if session and monotonic() >= renew_at:
-                        lease(2)
                     if result := check():
                         return result
+                    if session and monotonic() >= renew_at:
+                        lease(2, expect_revocation)
                     rclpy.spin_once(node, timeout_sec=.02)
                 raise AssertionError(f'Timeout; events {[(e.code,e.sequence,e.flags) for e in events]}')
 
@@ -89,7 +93,8 @@ def exercise(binary, production, osir_launch):
 
             def event(code, sequence=None, seconds=3):
                 return wait(lambda: next((e for e in events if e.code == code and
-                                          (sequence is None or e.sequence == sequence)), None), seconds)
+                                          (sequence is None or e.sequence == sequence)), None),
+                            seconds, expect_revocation=code == 0x85)
 
             try:
                 assert gateway.wait_for_service(timeout_sec=5)
