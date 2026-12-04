@@ -18,13 +18,13 @@ TERMINAL = {1: 0x89, 2: 0x84, 3: 0x84, 17: 0x83}
 def execute(node, args):
     gateway = node.create_client(Command, 'lifter/command')
     events = []
-    subscription = node.create_subscription(Event, 'lifter/events', events.append, 50)
+    node.create_subscription(Event, 'lifter/events', events.append, 50)
     if not gateway.wait_for_service(timeout_sec=3):
         raise RuntimeError('Lifter service unavailable')
     deadline = monotonic() + 2
-    while not subscription.get_publisher_count() and monotonic() < deadline:
+    while not node.count_publishers('lifter/events') and monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=.05)
-    if not subscription.get_publisher_count():
+    if not node.count_publishers('lifter/events'):
         raise RuntimeError('Lifter event publisher unavailable')
     code = COMMANDS[args.command]
     request = Command.Request(command=code)

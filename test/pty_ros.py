@@ -4,11 +4,14 @@ import argparse
 from collections import deque
 from contextlib import contextmanager
 import os
+from pathlib import Path
+import signal
 import subprocess
 from time import monotonic
 
 import rclpy
 from rclpy.node import Node
+from ament_index_python.packages import get_package_prefix
 from lifter_interfaces.msg import Event, Telemetry
 from lifter_interfaces.srv import Command
 
@@ -19,7 +22,7 @@ def process(command, **options):
     try:
         yield child
     finally:
-        child.terminate()
+        child.send_signal(signal.SIGINT)
         child.wait(timeout=5)
 
 
@@ -34,7 +37,8 @@ def exercise(binary, production):
             response = plant.stdout.readline()
             assert response.startswith('plant '), response
 
-        with process(['ros2', 'run', 'lifter_comms', 'lead_screw_node.py', '--ros-args',
+        bridge = Path(get_package_prefix('lifter_comms')) / 'lib/lifter_comms/lead_screw_node.py'
+        with process([str(bridge), '--ros-args',
                       '-p', f'port:={port}', '-p', 'boot_delay:=0.2']):
             node = Node('lifter_pty_test')
             events, samples = deque(maxlen=128), deque(maxlen=50)
