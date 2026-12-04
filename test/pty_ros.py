@@ -13,7 +13,7 @@ import rclpy
 from rclpy.node import Node
 from ament_index_python.packages import get_package_prefix
 from lifter_interfaces.msg import Event, Telemetry
-from lifter_interfaces.srv import Command
+from lifter_interfaces.srv import SupervisedCommand, Supervision
 
 
 @contextmanager
@@ -46,11 +46,27 @@ def exercise(binary, production, osir_launch):
             events, samples = deque(maxlen=128), deque(maxlen=50)
             node.create_subscription(Event, 'lifter/events', events.append, 50)
             node.create_subscription(Telemetry, 'lifter/telemetry', samples.append, 20)
-            gateway = node.create_client(Command, 'lifter/command')
+            gateway = node.create_client(SupervisedCommand, 'lifter/supervised_command')
+            supervision = node.create_client(Supervision, 'lifter/supervision')
+            session = challenge = ''
+            renew_at = 0.
+
+            def lease(operation):
+                nonlocal session, challenge, renew_at
+                future = supervision.call_async(Supervision.Request(
+                    operation=operation, session=session, challenge=challenge))
+                rclpy.spin_until_future_complete(node, future, timeout_sec=.4)
+                assert future.done()
+                reply = future.result()
+                assert reply.accepted, reply
+                session, challenge = reply.session, reply.challenge
+                renew_at = monotonic() + .15
 
             def wait(check, seconds=3):
                 deadline = monotonic() + seconds
                 while monotonic() < deadline:
+                    if session and monotonic() >= renew_at:
+                        lease(2)
                     if result := check():
                         return result
                     rclpy.spin_once(node, timeout_sec=.02)
@@ -60,12 +76,12 @@ def exercise(binary, production, osir_launch):
                 events.clear()
                 # The bridge allows one transaction. Wait for a keepalive to clear if needed.
                 def attempt():
-                    reply = gateway.call_async(Command.Request(command=code, value=value,
+                    reply = gateway.call_async(SupervisedCommand.Request(session=session, command=code, value=value,
                                                                candidate_sequence=candidate))
                     rclpy.spin_until_future_complete(node, reply, timeout_sec=1)
                     assert reply.done()
                     result = reply.result()
-                    return None if result.message == 'Request in progress' else result
+                    return None if result.message in ('Request in progress', 'Bridge unavailable or command unsupported', 'CLEAR requires confirmed drive-off Fault state') else result
 
                 reply = wait(attempt)
                 assert reply.queued == queued, reply
@@ -78,6 +94,7 @@ def exercise(binary, production, osir_launch):
             try:
                 assert gateway.wait_for_service(timeout_sec=5)
                 wait(lambda: samples and samples[-1].distance_fresh, 6)
+                lease(1)
                 if not production:
                     control('position -7490')
                     control('pace .75')
@@ -113,9 +130,12 @@ def exercise(binary, production, osir_launch):
                     control('stall 1')
                     stalled = command(3, -400)
                     assert event(0x85, stalled).flags == 0x20
+                    session = ''
                     event(0x80, command(8))
                     wait(lambda: samples and samples[-1].state == 0 and not samples[-1].homed)
-                event(0x80, command(6))
+                sequence = command(6)
+                session = ''
+                event(0xe2, sequence)
             finally:
                 node.destroy_node()
 

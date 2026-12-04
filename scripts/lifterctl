@@ -2,17 +2,18 @@
 """Send an explicit operator command and wait for its firmware outcome."""
 import argparse
 import sys
+import select
 from time import monotonic
 
 import rclpy
 from rclpy.node import Node
 
 from lifter_interfaces.msg import Event
-from lifter_interfaces.srv import Command
+from lifter_interfaces.srv import Command, Supervision, SupervisedCommand
 
 COMMANDS = {'home': 1, 'absolute': 2, 'relative': 3, 'track': 4, 'hold': 5,
             'stop': 6, 'clear': 8, 'standoff': 9, 'confirm': 17}
-TERMINAL = {1: 0x89, 2: 0x84, 3: 0x84, 17: 0x83}
+TERMINAL = {6: 0xe2, 1: 0x89, 2: 0x84, 3: 0x84, 17: 0x83}
 
 
 def execute(node, args):
@@ -60,9 +61,77 @@ def execute(node, args):
     raise RuntimeError('Firmware outcome timed out')
 
 
+def console(node):
+    supervision = node.create_client(Supervision, 'lifter/supervision')
+    gateway = node.create_client(SupervisedCommand, 'lifter/supervised_command')
+    if not supervision.wait_for_service(timeout_sec=3) or not gateway.wait_for_service(timeout_sec=3):
+        raise RuntimeError('Supervised lifter services unavailable')
+    session = challenge = ''
+    renew_at = 0.
+    renewal = command = None
+    node.create_subscription(Event, 'lifter/events',
+                             lambda e: print(f'Event {e.code:#04x} seq={e.sequence} '
+                                             f'value={e.value} flags={e.flags:#04x}', flush=True), 50)
+    print('Commands: arm, home, confirm SEQUENCE, absolute COUNTS, relative COUNTS, '
+          'standoff MM, track, hold, stop, clear, quit', flush=True)
+    while rclpy.ok():
+        rclpy.spin_once(node, timeout_sec=.02)
+        if renewal and renewal.done():
+            reply = renewal.result()
+            renewal = None
+            if not reply.accepted:
+                print(reply.message, flush=True)
+            session = reply.session if reply.accepted else ''
+            challenge = reply.challenge if reply.accepted else ''
+        if command and command.done():
+            reply = command.result()
+            print(f'{reply.message}; sequence={reply.sequence}', flush=True)
+            command = None
+        now = monotonic()
+        if session and renewal is None and now >= renew_at:
+            renewal = supervision.call_async(Supervision.Request(
+                operation=2, session=session, challenge=challenge))
+            renew_at = now + .15
+        if not select.select([sys.stdin], [], [], 0)[0]:
+            continue
+        line = sys.stdin.readline()
+        if not line or line.strip() == 'quit':
+            if session:
+                release = supervision.call_async(Supervision.Request(operation=3, session=session))
+                rclpy.spin_until_future_complete(node, release, timeout_sec=.25)
+            return
+        parts = line.split()
+        if not parts:
+            continue
+        name = parts[0]
+        if name == 'arm' and len(parts) == 1 and not session and renewal is None:
+            renewal = supervision.call_async(Supervision.Request(operation=1))
+            renew_at = now + .15
+            continue
+        try:
+            code = COMMANDS[name]
+            if len(parts) != (2 if code in (2, 3, 9, 17) else 1):
+                raise ValueError
+            value = int(parts[1]) if len(parts) == 2 else 0
+            if not -(2**31) <= value < 2**31 or (code == 17 and not 0 <= value <= 255):
+                raise ValueError
+        except (KeyError, ValueError):
+            print('Invalid command or value', flush=True)
+            continue
+        if command and code != 6:
+            print('Previous request pending', flush=True)
+            continue
+        command = gateway.call_async(SupervisedCommand.Request(
+            session=session, command=code, value=0 if code == 17 else value,
+            candidate_sequence=value if code == 17 else 0))
+        if code == 6:
+            session = challenge = ''
+            renewal = None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=COMMANDS)
+    parser.add_argument('command', choices=('supervise', 'stop', 'clear'))
     parser.add_argument('value', type=int, nargs='?')
     args = parser.parse_args()
     if (args.command in ('absolute', 'relative', 'standoff', 'confirm')) != (args.value is not None):
@@ -74,7 +143,10 @@ def main():
     rclpy.init()
     node = Node('lifter_operator')
     try:
-        execute(node, args)
+        if args.command == 'supervise':
+            console(node)
+        else:
+            execute(node, args)
     except RuntimeError as error:
         sys.exit(str(error))
     finally:
