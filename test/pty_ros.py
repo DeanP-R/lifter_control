@@ -55,6 +55,7 @@ def exercise(binary, production):
                 raise AssertionError(f'Timeout; events {[(e.code,e.sequence,e.flags) for e in events]}')
 
             def command(code, value=0, candidate=0, queued=True):
+                events.clear()
                 # The bridge allows one transaction. Wait for a keepalive to clear if needed.
                 def attempt():
                     reply = gateway.call_async(Command.Request(command=code, value=value,
@@ -100,6 +101,7 @@ def exercise(binary, production):
                     wait(lambda: samples and samples[-1].state == 0)
                     assert abs(samples[-1].encoder_mm - samples[-1].encoder_counts / 100) < .001
                     control('surface 16')
+                    wait(lambda: samples and samples[-1].distance_mm >= 13)
                     tracked = command(4)
                     event(0x80, tracked)
                     wait(lambda: samples and samples[-1].state == 3 and
