@@ -26,7 +26,7 @@ def process(command, **options):
         child.wait(timeout=5)
 
 
-def exercise(binary, production):
+def exercise(binary, production, osir_launch):
     with process([binary, '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                  text=True) as plant:
         port = plant.stdout.readline().strip()
@@ -38,8 +38,10 @@ def exercise(binary, production):
             assert response.startswith('plant '), response
 
         bridge = Path(get_package_prefix('lifter_comms')) / 'lib/lifter_comms/lead_screw_node.py'
-        with process([str(bridge), '--ros-args',
-                      '-p', f'port:={port}', '-p', 'boot_delay:=0.2']):
+        command_line = (['ros2', 'launch', 'state_estimation', 'lead_screw_commissioning.launch.py',
+                         f'port:={port}'] if osir_launch else
+                        [str(bridge), '--ros-args', '-p', f'port:={port}', '-p', 'boot_delay:=0.2'])
+        with process(command_line):
             node = Node('lifter_pty_test')
             events, samples = deque(maxlen=128), deque(maxlen=50)
             node.create_subscription(Event, 'lifter/events', events.append, 50)
@@ -75,7 +77,7 @@ def exercise(binary, production):
 
             try:
                 assert gateway.wait_for_service(timeout_sec=5)
-                wait(lambda: samples and samples[-1].distance_fresh)
+                wait(lambda: samples and samples[-1].distance_fresh, 6)
                 if not production:
                     control('position -7490')
                     control('pace .75')
@@ -122,12 +124,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('production_plant')
     parser.add_argument('tracking_plant')
+    parser.add_argument('--osir-launch', action='store_true')
     args = parser.parse_args()
     assert os.environ.get('ROS_LOCALHOST_ONLY') == '1'
     rclpy.init()
     try:
-        exercise(args.production_plant, True)
-        exercise(args.tracking_plant, False)
+        exercise(args.production_plant, True, args.osir_launch)
+        exercise(args.tracking_plant, False, args.osir_launch)
         print('ROS 2 DDS client → installed bridge → PTY → firmware passed')
     finally:
         rclpy.try_shutdown()
